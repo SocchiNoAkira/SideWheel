@@ -15,30 +15,36 @@ use serde_json::{Map, Value};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
-    DEFAULT_PITCH, FF_DONTCARE, GetStockObject, HBRUSH, HDC, NULL_BRUSH, OUT_DEFAULT_PRECIS,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DEFAULT_PITCH, FF_DONTCARE, GetDC, GetPixel, GetStockObject, HBRUSH, HDC, InvalidateRect,
+    NULL_BRUSH, OPAQUE, OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    RDW_UPDATENOW, RedrawWindow, ReleaseDC, SetBkColor, SetBkMode, SetTextColor,
 };
 use windows::Win32::System::SystemServices::SS_LEFT;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Controls::{NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE};
+use windows::Win32::UI::Controls::{
+    NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCOUNT,
+    CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW,
+    CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
     GetSystemMetrics, GetWindowTextW, HICON, HMENU, IDC_ARROW, IDI_APPLICATION, KillTimer,
-    LoadCursorW, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY,
-    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL,
+    LoadCursorW, LoadIconW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MESSAGEBOX_STYLE,
+    MessageBoxW, PostMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
+    SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT, WM_SETREDRAW,
+    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -95,22 +101,10 @@ const ID_SAVE: u32 = 1602;
 const ID_CLOSE: u32 = 1603;
 
 const PARAM_BUTTON_BASE: u32 = 2000;
+const WM_APP_DEFERRED: u32 = WM_APP + 90;
 
-// Raw Win32 control messages, kept numeric to avoid newtype conversions.
-const LB_ADDSTRING: u32 = 0x0180;
-const LB_GETCURSEL: u32 = 0x0187;
-const LB_SETCURSEL: u32 = 0x0186;
-const LB_RESETCONTENT: u32 = 0x0184;
-const LB_GETTEXTLEN: u32 = 0x018A;
-const LB_GETTEXT: u32 = 0x0189;
-const CB_ADDSTRING: u32 = 0x0143;
-const CB_GETCURSEL: u32 = 0x0147;
-const CB_SETCURSEL: u32 = 0x014E;
-const CB_RESETCONTENT: u32 = 0x014B;
-const CB_GETLBTEXTLEN: u32 = 0x0149;
-const CB_GETLBTEXT: u32 = 0x0148;
-const EM_SETSEL: u32 = 0x00B1;
-const BM_CLICK_MSG: u32 = 0x00F5;
+// Control message constants come from the `windows` crate (imported above) so a
+// hand-typed hex value can never drift from the real definition.
 
 const LBN_SELCHANGE: u32 = 1;
 const CBN_SELCHANGE: u32 = 1;
@@ -121,11 +115,30 @@ const BUTTON_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_P
 
 thread_local! {
     static UI: RefCell<SettingsUi> = RefCell::new(SettingsUi::new());
+    static DEFERRED: RefCell<Vec<DeferredAction>> = const { RefCell::new(Vec::new()) };
+}
+
+static TAB_HWND: AtomicIsize = AtomicIsize::new(0);
+
+// Modal dialogs run a nested message loop. Executing them while `UI` is mutably
+// borrowed makes Win32 notification messages silently disappear, which desyncs
+// listbox selections from the cached indices. Queue them until the borrow ends.
+enum DeferredAction {
+    Message {
+        title: String,
+        text: String,
+        style: MESSAGEBOX_STYLE,
+    },
+    PickBlockedExe,
+    PickParamFile {
+        param_index: usize,
+    },
 }
 
 struct ParamControl {
     key: String,
     kind: ParamKind,
+    label: isize,
     edit: isize,
     button: isize,
     button_kind: u8, // 1 = hotkey record, 2 = browse
@@ -383,6 +396,35 @@ unsafe extern "system" fn settings_proc(
             });
             LRESULT(0)
         }
+        WM_APP_DEFERRED => {
+            let actions = DEFERRED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+            for action in actions {
+                match action {
+                    DeferredAction::Message { title, text, style } => {
+                        show_message(hwnd_isize(window), &title, &text, style);
+                    }
+                    DeferredAction::PickBlockedExe => {
+                        if let Some(path) = pick_file(
+                            hwnd_isize(window),
+                            "选择要屏蔽的程序",
+                            "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0",
+                        ) {
+                            UI.with(|cell| {
+                                cell.borrow_mut().add_blocked_app_from_path(&path);
+                            });
+                        }
+                    }
+                    DeferredAction::PickParamFile { param_index } => {
+                        if let Some(path) = pick_file(hwnd_isize(window), "选择文件", "所有文件 (*.*)\0*.*\0\0") {
+                            UI.with(|cell| {
+                                cell.borrow_mut().apply_param_file(param_index, &path);
+                            });
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             let timer_id = wparam.0;
             UI.with(|cell| {
@@ -394,8 +436,24 @@ unsafe extern "system" fn settings_proc(
         }
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            // Transparent STATIC labels leave old glyphs behind when SetWindowTextW
+            // shortens their text. Draw text with an opaque background sampled from
+            // the tab control so updated labels erase cleanly without visible boxes.
+            let tab = TAB_HWND.load(Ordering::Relaxed);
+            let bg = if tab != 0 {
+                unsafe {
+                    let tab_hwnd = hwnd(tab);
+                    let tab_dc = GetDC(Some(tab_hwnd));
+                    let pixel = GetPixel(tab_dc, 4, 4);
+                    let _ = ReleaseDC(Some(tab_hwnd), tab_dc);
+                    pixel
+                }
+            } else {
+                COLORREF(0x00F0F0F0)
+            };
             unsafe {
-                let _ = SetBkMode(hdc, TRANSPARENT);
+                let _ = SetBkMode(hdc, OPAQUE);
+                let _ = SetBkColor(hdc, bg);
                 let _ = SetTextColor(hdc, COLORREF(0x00262626));
                 let brush = GetStockObject(NULL_BRUSH);
                 LRESULT(brush.0 as isize)
@@ -540,7 +598,8 @@ impl SettingsUi {
     fn edit(&mut self, page: usize, text: &str, x: i32, y: i32, w: i32, h: i32, id: u32, multiline: bool) -> isize {
         let mut style = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0;
         if multiline {
-            style |= 0x0004 | 0x0040 | 0x0100; // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN? (0x1000 is want return)
+            // ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL | ES_WANTRETURN
+            style |= 0x0004 | 0x0040 | 0x0100 | 0x1000;
             style |= WS_VSCROLL.0;
         } else {
             style |= 0x0080; // ES_AUTOHSCROLL
@@ -584,6 +643,7 @@ impl SettingsUi {
             self.font_body,
         );
         self.tab = tab;
+        TAB_HWND.store(tab, Ordering::Relaxed);
         for (index, title) in ["轮盘", "功能库", "触发与外观", "屏蔽规则", "插件", "常规"].iter().enumerate() {
             let mut text = to_wide(title);
             let mut item: TCITEMW = unsafe { std::mem::zeroed() };
@@ -826,7 +886,7 @@ impl SettingsUi {
         self.label(5, "常规", 30, 56, 300, 28, heading, 0);
         let auto = self.checkbox(5, "开机自启动（登录后在后台启动，不显示设置窗口）", 40, 104, 560, 28, ID_GENERAL_AUTOSTART);
         self.autostart_check = auto;
-        let info = self.label(5, "", 40, 158, 800, 240, self.font_body, ID_GENERAL_INFO);
+        let info = self.label(5, "", 40, 152, 800, 264, self.font_body, ID_GENERAL_INFO);
         self.general_info = info;
         self.button(5, "打开配置文件夹", 40, 430, 170, 34, ID_OPEN_FOLDER);
         self.button(5, "打开插件目录", 226, 430, 170, 34, ID_OPEN_PLUGIN_DIR);
@@ -844,6 +904,13 @@ impl SettingsUi {
     }
 
     fn apply_page_visibility(&self, page: usize) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let main = hwnd(self.hwnd);
+        unsafe {
+            let _ = SendMessageW(main, WM_SETREDRAW, Some(WPARAM(0)), None);
+        }
         for (index, handles) in self.pages.iter().enumerate() {
             let show = index == page;
             for &handle in handles {
@@ -854,6 +921,15 @@ impl SettingsUi {
                 }
             }
         }
+        unsafe {
+            let _ = SendMessageW(main, WM_SETREDRAW, Some(WPARAM(1)), None);
+            let _ = RedrawWindow(
+                Some(main),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_UPDATENOW,
+            );
+        }
     }
 
     fn switch_page(&mut self, page: usize) {
@@ -862,6 +938,7 @@ impl SettingsUi {
         }
         if self.current_page == 0 {
             self.commit_item_editor();
+            self.refresh_item_list();
         } else if self.current_page == 2 {
             let _ = self.read_trigger_fields();
         } else if self.current_page == 3 {
@@ -892,9 +969,9 @@ impl SettingsUi {
     }
 
     fn reload_from_state(&mut self) {
-        let (cfg, config_path, log_path) = {
+        let cfg = {
             let st = state().lock().unwrap_or_else(|e| e.into_inner());
-            (st.config.clone(), st.config_path.clone(), st.log_path.clone())
+            st.config.clone()
         };
         self.draft = cfg;
         self.stop_recording();
@@ -912,15 +989,6 @@ impl SettingsUi {
         if self.preview_status != 0 {
             set_text(self.preview_status, "预览不会执行动作；Esc 或右键取消。");
         }
-        if self.general_info != 0 {
-            let text = format!(
-                "版本 {}\r\n\r\n配置文件：\r\n{}\r\n\r\n日志文件：\r\n{}\r\n\r\n技术栈：Rust + 原生 Win32 + Direct2D/DirectWrite。\r\n轮盘、钩子、动作与插件均在同一进程内运行，无额外运行时依赖。",
-                env!("CARGO_PKG_VERSION"),
-                config_path.display(),
-                log_path.display()
-            );
-            set_text(self.general_info, &text);
-        }
     }
 }
 
@@ -933,6 +1001,7 @@ impl SettingsUi {
         if self.item_list == 0 {
             return;
         }
+        list_begin_update(self.item_list);
         list_reset(self.item_list);
         for (index, item) in self.draft.items.iter().enumerate() {
             let summary = match actions::find_action(&item.action_id) {
@@ -955,6 +1024,7 @@ impl SettingsUi {
             let index = index.min(self.draft.items.len().saturating_sub(1));
             list_set_sel(self.item_list, index);
         }
+        list_end_update(self.item_list);
     }
 
     fn load_item_editor(&mut self, index: usize) {
@@ -1014,21 +1084,19 @@ impl SettingsUi {
         let value = actions::param_string(&item.params, &param.key);
         let value = if value.is_empty() { param.default.clone() } else { value };
         let required_mark = if param.required { " *" } else { "" };
-        self.add_handle(
+        let label_handle = self.make(
             0,
-            self.make(
-                0,
-                "STATIC",
-                &format!("{}{}", param.label, required_mark),
-                STATIC_LEFT,
-                552,
-                y,
-                318,
-                20,
-                0,
-                self.font_small,
-            ),
+            "STATIC",
+            &format!("{}{}", param.label, required_mark),
+            STATIC_LEFT,
+            552,
+            y,
+            318,
+            20,
+            0,
+            self.font_small,
         );
+        self.add_handle(0, label_handle);
         let control_id = 3000 + param_index as u32;
         let edit;
         let mut button = 0isize;
@@ -1068,6 +1136,7 @@ impl SettingsUi {
         self.param_controls.push(ParamControl {
             key: param.key.clone(),
             kind: param.kind.clone(),
+            label: label_handle,
             edit,
             button,
             button_kind,
@@ -1077,7 +1146,7 @@ impl SettingsUi {
     fn destroy_param_controls(&mut self) {
         self.stop_recording();
         for control in self.param_controls.drain(..) {
-            for handle in [control.edit, control.button] {
+            for handle in [control.label, control.edit, control.button] {
                 if handle != 0 {
                     self.pages[0].retain(|&h| h != handle);
                     unsafe {
@@ -1123,7 +1192,19 @@ impl SettingsUi {
         self.draft.items[index].label = label;
         self.draft.items[index].icon = icon;
         self.draft.items[index].params = params;
-        self.refresh_item_list();
+    }
+
+    /// Authoritative item index: the listbox selection, synchronized back into
+    /// `item_index` so editor, delete and move always target the highlighted row.
+    fn selected_item_index(&mut self) -> Option<usize> {
+        let index = resolve_item_index(
+            list_selected(self.item_list),
+            self.item_index,
+            self.draft.items.len(),
+        )?;
+        self.item_index = Some(index);
+        list_set_sel(self.item_list, index);
+        Some(index)
     }
 
     fn on_item_selected(&mut self) {
@@ -1133,14 +1214,19 @@ impl SettingsUi {
         if self.item_index == Some(selected) {
             return;
         }
+        // Commit editor values to the *old* item before switching, then update
+        // the cached index and listbox together (never refresh the listbox while
+        // it still points at the old index).
         self.commit_item_editor();
+        self.item_index = Some(selected);
+        self.refresh_item_list();
         self.load_item_editor(selected);
     }
 
     fn add_blank_item(&mut self) {
         self.commit_item_editor();
         if self.draft.items.len() >= MAX_ITEMS {
-            show_message(self.hwnd, "SideWheel", "轮盘最多只能有 8 个选项。", MB_OK | MB_ICONINFORMATION);
+            defer_message(self.hwnd, "SideWheel", "轮盘最多只能有 8 个选项。", MB_OK | MB_ICONINFORMATION);
             return;
         }
         self.switch_page(1);
@@ -1149,10 +1235,10 @@ impl SettingsUi {
     fn delete_item(&mut self) {
         self.commit_item_editor();
         if self.draft.items.len() <= MIN_ITEMS {
-            show_message(self.hwnd, "SideWheel", "轮盘至少保留 1 个选项。", MB_OK | MB_ICONINFORMATION);
+            defer_message(self.hwnd, "SideWheel", "轮盘至少保留 1 个选项。", MB_OK | MB_ICONINFORMATION);
             return;
         }
-        let Some(index) = self.item_index else {
+        let Some(index) = self.selected_item_index() else {
             return;
         };
         if index >= self.draft.items.len() {
@@ -1167,7 +1253,7 @@ impl SettingsUi {
 
     fn move_item(&mut self, delta: isize) {
         self.commit_item_editor();
-        let Some(index) = self.item_index else {
+        let Some(index) = self.selected_item_index() else {
             return;
         };
         let target = index as isize + delta;
@@ -1200,12 +1286,14 @@ impl SettingsUi {
         }
         self.lib_categories = categories;
         let previous = list_selected(self.lib_category).unwrap_or(0);
+        list_begin_update(self.lib_category);
         list_reset(self.lib_category);
         for category in &self.lib_categories {
             list_add(self.lib_category, category);
         }
         let selected = previous.min(self.lib_categories.len().saturating_sub(1));
         list_set_sel(self.lib_category, selected);
+        list_end_update(self.lib_category);
         self.refresh_library_actions();
     }
 
@@ -1214,18 +1302,31 @@ impl SettingsUi {
             return;
         }
         let category_index = list_selected(self.lib_category).unwrap_or(0);
-        let category = self.lib_categories.get(category_index).cloned().unwrap_or_else(|| "全部".into());
+        let category = self
+            .lib_categories
+            .get(category_index)
+            .cloned()
+            .unwrap_or_else(|| "全部".into());
+        let previous_id = list_selected(self.lib_actions)
+            .and_then(|i| self.lib_action_list.get(i))
+            .map(|a| a.id.clone());
         self.lib_action_list = actions::all_actions()
             .into_iter()
             .filter(|a| category == "全部" || a.category == category)
             .collect();
+        list_begin_update(self.lib_actions);
         list_reset(self.lib_actions);
         for action in &self.lib_action_list {
             list_add(self.lib_actions, &action.name);
         }
         if !self.lib_action_list.is_empty() {
-            list_set_sel(self.lib_actions, 0);
+            let select = previous_id
+                .as_deref()
+                .and_then(|id| self.lib_action_list.iter().position(|a| a.id == id))
+                .unwrap_or(0);
+            list_set_sel(self.lib_actions, select);
         }
+        list_end_update(self.lib_actions);
         self.update_library_detail();
     }
 
@@ -1235,6 +1336,7 @@ impl SettingsUi {
             return;
         };
         let Some(def) = self.lib_action_list.get(index) else {
+            set_text(self.lib_detail, "请选择一个功能。");
             return;
         };
         let source = match &def.source {
@@ -1265,10 +1367,18 @@ impl SettingsUi {
     }
 
     fn add_library_action(&mut self) {
-        let Some(index) = list_selected(self.lib_actions) else {
-            return;
-        };
-        let Some(def) = self.lib_action_list.get(index).cloned() else {
+        // Always resolve from the live listbox selection; if the cached action
+        // list ever diverged from the displayed rows, rebuild before adding.
+        let mut index = list_selected(self.lib_actions);
+        let mut def = index.and_then(|i| self.lib_action_list.get(i).cloned());
+        if let (Some(i), Some(action)) = (index, def.as_ref())
+            && list_get_text(self.lib_actions, i) != action.name
+        {
+            self.refresh_library_actions();
+            index = list_selected(self.lib_actions);
+            def = index.and_then(|i| self.lib_action_list.get(i).cloned());
+        }
+        let (Some(_index), Some(def)) = (index, def) else {
             return;
         };
         self.commit_item_editor();
@@ -1350,6 +1460,7 @@ impl SettingsUi {
         if self.block_list == 0 {
             return;
         }
+        list_begin_update(self.block_list);
         list_reset(self.block_list);
         for app in &self.draft.blocking.apps {
             let text = if app.path.is_empty() {
@@ -1359,6 +1470,7 @@ impl SettingsUi {
             };
             list_add(self.block_list, &text);
         }
+        list_end_update(self.block_list);
     }
 
     fn add_blocked_app(&mut self, name: &str, path: &str) {
@@ -1427,14 +1539,16 @@ impl SettingsUi {
     }
 
     fn browse_blocked_exe(&mut self) {
-        if let Some(path) = pick_file(self.hwnd, "选择要屏蔽的程序", "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0") {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let path_text = path.to_string_lossy().to_string();
-            self.add_blocked_app(&name, &path_text);
-        }
+        defer_pick_blocked_exe(self.hwnd);
+    }
+
+    fn add_blocked_app_from_path(&mut self, path: &std::path::Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let path_text = path.to_string_lossy().to_string();
+        self.add_blocked_app(&name, &path_text);
     }
 
     fn remove_blocked_app(&mut self) {
@@ -1460,6 +1574,7 @@ impl SettingsUi {
             return;
         }
         let previous = list_selected(self.plugin_list).unwrap_or(0);
+        list_begin_update(self.plugin_list);
         list_reset(self.plugin_list);
         let infos = plugins::list_plugins();
         for info in &infos {
@@ -1469,6 +1584,7 @@ impl SettingsUi {
         if !infos.is_empty() {
             list_set_sel(self.plugin_list, previous.min(infos.len() - 1));
         }
+        list_end_update(self.plugin_list);
         self.update_plugin_detail();
     }
 
@@ -1513,16 +1629,16 @@ impl SettingsUi {
         };
         let enable = !info.effective;
         if enable && info.error.is_some() {
-            show_message(self.hwnd, "SideWheel", &format!("插件无法启用：{}", info.error.clone().unwrap_or_default()), MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", &format!("插件无法启用：{}", info.error.clone().unwrap_or_default()), MB_OK | MB_ICONERROR);
             return;
         }
         self.commit_item_editor();
         if let Err(error) = plugins::set_enabled(&mut self.draft.plugins, &info.id, enable) {
-            show_message(self.hwnd, "SideWheel", &format!("切换插件状态失败：{error}"), MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", &format!("切换插件状态失败：{error}"), MB_OK | MB_ICONERROR);
             return;
         }
         if let Err(error) = self.persist_runtime_config() {
-            show_message(self.hwnd, "SideWheel", &format!("保存插件配置失败：{error}"), MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", &format!("保存插件配置失败：{error}"), MB_OK | MB_ICONERROR);
             return;
         }
         self.refresh_plugin_list();
@@ -1554,7 +1670,7 @@ impl SettingsUi {
     fn open_plugin_folder(&mut self) {
         match plugins::open_plugins_folder() {
             Ok(dir) => set_text(self.plugin_note, &format!("已打开用户插件目录：{}", dir.display())),
-            Err(error) => show_message(self.hwnd, "SideWheel", &error, MB_OK | MB_ICONERROR),
+            Err(error) => defer_message(self.hwnd, "SideWheel", &error, MB_OK | MB_ICONERROR),
         }
     }
 
@@ -1586,7 +1702,7 @@ impl SettingsUi {
             (st.config_path.clone(), st.log_path.clone())
         };
         let text = format!(
-            "版本 {}\r\n\r\n配置文件：\r\n{}\r\n\r\n日志文件：\r\n{}\r\n\r\n技术栈：Rust + 原生 Win32 + Direct2D/DirectWrite。\r\n轮盘、钩子、动作与插件均在同一进程内运行，无额外运行时依赖。\r\n\r\n插件目录：\r\n· 程序目录\\plugins\\\r\n· %APPDATA%\\SideWheel\\plugins\\",
+            "版本 {}\r\n\r\n配置文件：{}\r\n日志文件：{}\r\n\r\n技术栈：Rust + 原生 Win32 + Direct2D/DirectWrite。\r\n轮盘、钩子、动作与插件均在同一进程内运行，无额外运行时依赖。\r\n\r\n插件目录：\r\n· 程序目录\\plugins\\\r\n· %APPDATA%\\SideWheel\\plugins\\",
             env!("CARGO_PKG_VERSION"),
             config_path.display(),
             log_path.display()
@@ -1598,7 +1714,7 @@ impl SettingsUi {
     fn save_and_apply(&mut self) {
         self.commit_item_editor();
         if let Err(error) = self.read_trigger_fields() {
-            show_message(self.hwnd, "SideWheel", &error, MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", &error, MB_OK | MB_ICONERROR);
             set_tab_selection(self.tab, 2);
             self.switch_page(2);
             return;
@@ -1607,12 +1723,12 @@ impl SettingsUi {
         self.draft.autostart = checked(self.autostart_check);
 
         if self.draft.items.len() < MIN_ITEMS || self.draft.items.len() > MAX_ITEMS {
-            show_message(self.hwnd, "SideWheel", "轮盘选项数量必须在 1–8 之间。", MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", "轮盘选项数量必须在 1–8 之间。", MB_OK | MB_ICONERROR);
             return;
         }
         for (index, item) in self.draft.items.iter().enumerate() {
             let Some(def) = actions::find_action(&item.action_id) else {
-                show_message(
+                defer_message(
                     self.hwnd,
                     "SideWheel",
                     &format!("第 {} 项「{}」的动作不可用（{}）。请重新从功能库添加。", index + 1, item.label, item.action_id),
@@ -1626,7 +1742,7 @@ impl SettingsUi {
                 return;
             };
             if let Err(error) = actions::validate_params(&def, &item.params) {
-                show_message(
+                defer_message(
                     self.hwnd,
                     "SideWheel",
                     &format!("第 {} 项「{}」参数有误：{error}", index + 1, item.label),
@@ -1647,7 +1763,7 @@ impl SettingsUi {
             st.config_path.clone()
         };
         if let Err(error) = save(&path, &self.draft) {
-            show_message(self.hwnd, "SideWheel", &format!("保存配置失败：{error}"), MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", &format!("保存配置失败：{error}"), MB_OK | MB_ICONERROR);
             return;
         }
         {
@@ -1668,7 +1784,7 @@ impl SettingsUi {
     fn toggle_autostart(&mut self) {
         let wanted = checked(self.autostart_check);
         if let Err(error) = win::set_autostart(wanted) {
-            show_message(self.hwnd, "SideWheel", &format!("设置开机自启动失败：\n{error}"), MB_OK | MB_ICONERROR);
+            defer_message(self.hwnd, "SideWheel", &format!("设置开机自启动失败：\n{error}"), MB_OK | MB_ICONERROR);
             set_checked(self.autostart_check, !wanted);
             return;
         }
@@ -1730,22 +1846,19 @@ impl SettingsUi {
     }
 
     fn on_param_button(&mut self, param_index: usize) {
-        let Some((button_kind, edit)) = self
-            .param_controls
-            .get(param_index)
-            .map(|c| (c.button_kind, c.edit))
-        else {
+        let Some(button_kind) = self.param_controls.get(param_index).map(|c| c.button_kind) else {
             return;
         };
         match button_kind {
             1 => self.start_recording(param_index),
-            2 => {
-                let path = pick_file(self.hwnd, "选择文件", "所有文件 (*.*)\0*.*\0\0");
-                if let Some(path) = path {
-                    set_text(edit, &path.to_string_lossy());
-                }
-            }
+            2 => defer_pick_param_file(self.hwnd, param_index),
             _ => {}
+        }
+    }
+
+    fn apply_param_file(&mut self, param_index: usize, path: &std::path::Path) {
+        if let Some(control) = self.param_controls.get(param_index) {
+            set_text(control.edit, &path.to_string_lossy());
         }
     }
 
@@ -1929,7 +2042,42 @@ fn key_name(vk: u16) -> String {
 // Small Win32 helpers
 // ---------------------------------------------------------------------------
 
-fn show_message(owner: isize, title: &str, text: &str, style: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) {
+fn defer_message(owner: isize, title: &str, text: &str, style: MESSAGEBOX_STYLE) {
+    DEFERRED.with(|cell| {
+        cell.borrow_mut().push(DeferredAction::Message {
+            title: title.to_string(),
+            text: text.to_string(),
+            style,
+        });
+    });
+    if owner != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(owner)), WM_APP_DEFERRED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn defer_pick_blocked_exe(owner: isize) {
+    DEFERRED.with(|cell| cell.borrow_mut().push(DeferredAction::PickBlockedExe));
+    if owner != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(owner)), WM_APP_DEFERRED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn defer_pick_param_file(owner: isize, param_index: usize) {
+    DEFERRED.with(|cell| {
+        cell.borrow_mut().push(DeferredAction::PickParamFile { param_index });
+    });
+    if owner != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(owner)), WM_APP_DEFERRED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn show_message(owner: isize, title: &str, text: &str, style: MESSAGEBOX_STYLE) {
     let title_w = to_wide(title);
     let text_w = to_wide(text);
     unsafe {
@@ -1949,6 +2097,33 @@ fn set_text(handle: isize, text: &str) {
     let wide = to_wide(text);
     unsafe {
         let _ = SetWindowTextW(hwnd(handle), PCWSTR(wide.as_ptr()));
+        let _ = InvalidateRect(Some(hwnd(handle)), None, true);
+    }
+}
+
+/// Pure resolution used by delete/move so the row operated on always matches
+/// the row highlighted in the listbox. Live selection wins over cached state.
+fn resolve_item_index(live_selected: Option<usize>, cached: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    live_selected.or(cached).map(|i| i.min(len - 1))
+}
+
+fn list_begin_update(handle: isize) {
+    if handle != 0 {
+        unsafe {
+            let _ = SendMessageW(hwnd(handle), WM_SETREDRAW, Some(WPARAM(0)), None);
+        }
+    }
+}
+
+fn list_end_update(handle: isize) {
+    if handle != 0 {
+        unsafe {
+            let _ = SendMessageW(hwnd(handle), WM_SETREDRAW, Some(WPARAM(1)), None);
+            let _ = InvalidateRect(Some(hwnd(handle)), None, true);
+        }
     }
 }
 
@@ -2073,7 +2248,7 @@ fn combo_set_sel(handle: isize, index: usize) {
 }
 
 fn combo_set_text(handle: isize, text: &str) {
-    let len = unsafe { SendMessageW(hwnd(handle), 0x0146, None, None).0 }; // CB_GETCOUNT
+    let len = unsafe { SendMessageW(hwnd(handle), CB_GETCOUNT, None, None).0 };
     for index in 0..len.max(0) as usize {
         let tlen = unsafe { SendMessageW(hwnd(handle), CB_GETLBTEXTLEN, Some(WPARAM(index)), None).0 };
         if tlen <= 0 {
@@ -2140,7 +2315,7 @@ fn update_icon_preview(handle: isize, icon: &str) {
 fn set_tab_selection(tab: isize, index: usize) {
     if tab != 0 {
         unsafe {
-            let _ = SendMessageW(hwnd(tab), 0x130C, Some(WPARAM(index)), None); // TCM_SETCURSEL = TCM_FIRST + 12
+            let _ = SendMessageW(hwnd(tab), TCM_SETCURSEL, Some(WPARAM(index)), None);
         }
     }
 }
@@ -2168,14 +2343,29 @@ fn pick_file(owner: isize, title: &str, filter: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&file_buffer[..len])))
 }
 
-#[allow(dead_code)]
-fn _unused_helpers() {
-    let _ = (WM_APP, GWLP_USERDATA, SetWindowLongPtrW, SetForegroundWindow, SetWindowPos, BM_CLICK_MSG, EM_SETSEL, LB_GETTEXT, LBN_SELCHANGE, CBN_SELCHANGE, list_get_text);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listbox_message_constants_match_official_win32_values() {
+        assert_eq!(LB_GETCURSEL, 0x0188);
+        assert_ne!(LB_GETCURSEL, windows::Win32::UI::WindowsAndMessaging::LB_GETSEL);
+        assert_eq!(LB_SETCURSEL, 0x0186);
+        assert_eq!(LB_RESETCONTENT, 0x0184);
+        assert_eq!(CB_GETCURSEL, 0x0147);
+        assert_eq!(CB_SETCURSEL, 0x014E);
+        assert_eq!(TCM_SETCURSEL, 0x130C);
+    }
+
+    #[test]
+    fn item_index_resolution_prefers_live_selection() {
+        assert_eq!(resolve_item_index(Some(2), Some(0), 5), Some(2));
+        assert_eq!(resolve_item_index(None, Some(1), 5), Some(1));
+        assert_eq!(resolve_item_index(None, None, 5), None);
+        assert_eq!(resolve_item_index(Some(9), Some(0), 3), Some(2));
+        assert_eq!(resolve_item_index(Some(0), Some(0), 0), None);
+    }
 
     #[test]
     fn settings_tab_state_switches_without_windows() {

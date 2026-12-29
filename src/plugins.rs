@@ -348,9 +348,13 @@ fn validate_manifest(manifest: &Manifest, dir: &Path) -> Result<(), String> {
             return Err(format!("动作「{}」缺少 name", action.id));
         }
         if native {
+            let mut param_keys = HashSet::new();
             for param in &action.params {
                 if param.key.trim().is_empty() {
                     return Err(format!("动作「{}」的参数缺少 key", action.id));
+                }
+                if !param_keys.insert(param.key.clone()) {
+                    return Err(format!("动作「{}」的参数 key「{}」重复", action.id, param.key));
                 }
                 parse_param_kind(&param.param_type, &param.options)?;
             }
@@ -605,6 +609,25 @@ type ExecuteFn = unsafe extern "system" fn(
     error_buf_len: usize,
 ) -> i32;
 
+/// Pure file-integrity gate run before loading any native plugin DLL.
+fn verify_approved_files(info: &PluginInfo, dll_path: &Path) -> Result<(), String> {
+    if !dll_path.is_file() {
+        return Err(format!("找不到插件 DLL：{}", dll_path.display()));
+    }
+    if info.entry.as_deref() != Some(dll_path) {
+        return Err("插件入口文件与已批准路径不一致，请重新启用".into());
+    }
+    // Re-verify on disk at execution time: a file replaced after scanning must
+    // never run under a previously approved hash.
+    let manifest_bytes = std::fs::read(info.dir.join("plugin.json"))
+        .map_err(|e| format!("读取插件清单失败：{e}"))?;
+    let current_hash = compute_hash(&manifest_bytes, Some(dll_path));
+    if current_hash != info.hash {
+        return Err("插件清单或 DLL 已变更，请到“插件”页重新加载并启用".into());
+    }
+    Ok(())
+}
+
 fn proc_address(module: HMODULE, name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
     unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }
 }
@@ -623,9 +646,7 @@ pub fn execute_native(
     if !info.effective {
         return Err("插件未启用或文件已变更，请到“插件”页重新启用".into());
     }
-    if !dll_path.is_file() {
-        return Err(format!("找不到插件 DLL：{}", dll_path.display()));
-    }
+    verify_approved_files(&info, dll_path)?;
     let path_w = to_wide(&dll_path.to_string_lossy());
     let module = unsafe {
         LoadLibraryExW(
@@ -746,6 +767,63 @@ mod tests {
         .unwrap();
         let scanned = scan_one(&pack).unwrap();
         assert!(scanned.info.error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_manifest_rejects_duplicate_param_keys() {
+        let dir = std::env::temp_dir().join(format!("sidewheel-test-params-{}", std::process::id()));
+        let pack = dir.join("dup-param");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("dummy.dll"), b"not a dll").unwrap();
+        std::fs::write(
+            pack.join("plugin.json"),
+            r#"{
+              "id":"test.dupparam","name":"Dup","version":"1","apiVersion":1,"entry":"dummy.dll",
+              "actions":[{
+                "id":"act","name":"Act","type":"","params":[
+                  {"key":"text","label":"A","type":"text"},
+                  {"key":"text","label":"B","type":"text"}
+                ]
+              }]
+            }"#,
+        )
+        .unwrap();
+        let scanned = scan_one(&pack).unwrap();
+        let error = scanned.info.error.expect("duplicate param key should fail");
+        assert!(error.contains("重复"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_plugin_hash_gate_rejects_tampered_files() {
+        let dir = std::env::temp_dir().join(format!("sidewheel-test-hash-{}", std::process::id()));
+        let pack = dir.join("hash-check");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&pack).unwrap();
+        let dll = pack.join("entry.dll");
+        std::fs::write(&dll, b"original bytes").unwrap();
+        std::fs::write(
+            pack.join("plugin.json"),
+            r#"{"id":"test.hash","name":"Hash","version":"1","apiVersion":1,"entry":"entry.dll","actions":[]}"#,
+        )
+        .unwrap();
+        let scanned = scan_one(&pack).unwrap();
+        let info = scanned.info;
+
+        assert!(verify_approved_files(&info, &dll).is_ok());
+
+        // Replacing the DLL after approval must be rejected before LoadLibraryExW.
+        std::fs::write(&dll, b"tampered bytes").unwrap();
+        assert!(verify_approved_files(&info, &dll).is_err());
+        std::fs::write(&dll, b"original bytes").unwrap();
+        assert!(verify_approved_files(&info, &dll).is_ok());
+
+        // A different entry path must also be rejected.
+        let other = pack.join("other.dll");
+        std::fs::write(&other, b"original bytes").unwrap();
+        assert!(verify_approved_files(&info, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

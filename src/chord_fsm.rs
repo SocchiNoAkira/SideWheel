@@ -108,9 +108,12 @@ impl ChordFsm {
                 if first == button {
                     fx.pass = true;
                 } else if blocked {
-                    self.mode = Mode::Idle;
+                    // `first` is still physically held: replay only its DOWN and
+                    // transition to PassthroughHeld so its real UP passes through
+                    // instead of being delivered a second time.
+                    self.mode = Mode::PassthroughHeld { button: first };
                     fx.kill_chord_timer = true;
-                    fx.replay_click = Some((first, true));
+                    fx.replay_click = Some((first, false));
                     fx.pass = true;
                 } else {
                     self.mode = Mode::WheelOpen;
@@ -250,9 +253,9 @@ impl ChordFsm {
         let mut fx = Effects::default();
         match self.mode {
             Mode::PendingFirst { button } => {
-                self.mode = Mode::Idle;
+                self.mode = Mode::PassthroughHeld { button };
                 fx.kill_chord_timer = true;
-                fx.replay_click = Some((button, true));
+                fx.replay_click = Some((button, false));
             }
             Mode::WheelOpen => {
                 self.selection = None;
@@ -379,7 +382,22 @@ mod tests {
         fsm.on_x_down(1, false, (0.0, 0.0));
         let second = fsm.on_x_down(2, true, (0.0, 0.0));
         assert!(second.pass);
-        assert_eq!(second.replay_click, Some((1, true)));
+        assert_eq!(second.replay_click, Some((1, false)));
+        assert_eq!(fsm.mode(), Mode::PassthroughHeld { button: 1 });
+        // Physical UP of button 1 must pass through exactly once (not be swallowed
+        // or duplicated after the down-only replay).
+        assert!(fsm.on_x_up(1, (0.0, 0.0), None).pass);
+        assert_eq!(fsm.mode(), Mode::Idle);
+    }
+
+    #[test]
+    fn cancel_pending_first_does_not_duplicate_button_up() {
+        let mut fsm = ChordFsm::new(150);
+        fsm.on_x_down(1, false, (0.0, 0.0));
+        let cancel = fsm.on_cancel();
+        assert_eq!(cancel.replay_click, Some((1, false)));
+        assert_eq!(fsm.mode(), Mode::PassthroughHeld { button: 1 });
+        assert!(fsm.on_x_up(1, (0.0, 0.0), None).pass);
         assert_eq!(fsm.mode(), Mode::Idle);
     }
 
