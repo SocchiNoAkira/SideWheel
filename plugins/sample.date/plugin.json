@@ -1,0 +1,26 @@
+{
+  "id": "sample.date",
+  "name": "日期工具（原生示例）",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "原生 DLL 插件示例：调用宿主 API 把当前本地日期写入剪贴板。",
+  "entry": "sample_date.dll",
+  "actions": [
+    {
+      "id": "ping",
+      "name": "原生插件自检",
+      "category": "原生插件示例",
+      "icon": "check",
+      "description": "验证原生 DLL 加载与 C ABI 调用，不改变系统状态。",
+      "params": []
+    },
+    {
+      "id": "copy-date",
+      "name": "复制当前日期",
+      "category": "原生插件示例",
+      "icon": "calendar",
+      "description": "把今天的本地日期（YYYY-MM-DD）复制到剪贴板。",
+      "params": []
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+/target
+/dist
+/artifacts
+/.workbuddy-ai
+**/*.rs.bk
+*.dll
+*.pdb
+*.lib
+*.exp

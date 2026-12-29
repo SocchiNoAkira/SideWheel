@@ -1,0 +1,33 @@
+SideWheel
+=========
+
+Copyright (c) 2026 SideWheel contributors.
+
+This program is an independent implementation in Rust + Win32.
+
+Design attribution
+------------------
+The radial menu geometry concept, staggered opening/closing timings,
+spring-hovered selection feel and overall interaction were adapted from:
+
+- GlacierGlimmer/zmd-charge-plus (Endfield Charge Plus), MIT License
+  Copyright (c) 2026 GlacierGlimmer
+  https://github.com/GlacierGlimmer/zmd-charge-plus
+- KnifeLemon/Filee (DonutMenu animation equations), MIT License
+  Copyright (c) 2026 Myeonggu Kim and Filee contributors
+  https://github.com/KnifeLemon/Filee
+
+SideWheel's implementation is written from scratch; no source code from those
+projects is redistributed here. The MIT terms above are preserved for clarity.
+
+Bundled components
+------------------
+- Rust standard library and Windows system DLLs (Direct2D, DirectWrite,
+  comctl32, shell32, dwmapi, user32, gdi32): governed by their respective
+  licenses and Microsoft terms.
+- Sample plugins in plugins/ are provided under the same terms as SideWheel.
+
+Privacy
+-------
+SideWheel runs entirely locally. It does not make network requests, does not
+collect telemetry, and does not log keystrokes, typed text or window titles.

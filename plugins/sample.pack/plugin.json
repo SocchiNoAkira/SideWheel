@@ -1,0 +1,27 @@
+{
+  "id": "sample.pack",
+  "name": "示例扩展包",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "声明式扩展示例，不含可执行代码；启用后即可在功能库中看到两个动作。",
+  "actions": [
+    {
+      "id": "open-downloads",
+      "name": "打开下载文件夹",
+      "category": "示例扩展包",
+      "icon": "folder",
+      "description": "打开当前用户的下载文件夹（shell:Downloads）。",
+      "type": "open",
+      "target": "shell:Downloads"
+    },
+    {
+      "id": "open-roaming",
+      "name": "打开配置目录",
+      "category": "示例扩展包",
+      "icon": "settings",
+      "description": "打开当前用户的 Roaming 应用数据目录（shell:AppData）。",
+      "type": "open",
+      "target": "shell:AppData"
+    }
+  ]
+}
